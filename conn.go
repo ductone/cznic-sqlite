@@ -5,6 +5,7 @@
 package sqlite // import "modernc.org/sqlite"
 
 import (
+	"container/list"
 	"context"
 	"database/sql/driver"
 	"fmt"
@@ -33,6 +34,8 @@ type conn struct {
 	intToTime         bool
 	textToTime        bool
 	integerTimeFormat string
+	stmtCache         map[string]*cachedStmt
+	stmtLRU           *list.List
 }
 
 func newConn(dsn string) (*conn, error) {
@@ -191,9 +194,7 @@ func (c *conn) columnText(pstmt uintptr, iCol int) (v string, err error) {
 		return "", nil
 	}
 
-	b := make([]byte, len)
-	copy(b, (*libc.RawMem)(unsafe.Pointer(p))[:len:len])
-	return string(b), nil
+	return string((*libc.RawMem)(unsafe.Pointer(p))[:len:len]), nil
 }
 
 // C documentation
@@ -449,68 +450,81 @@ func (c *conn) bind(pstmt uintptr, n int, args []driver.NamedValue) (allocs []ui
 			}
 		}
 
-		var p uintptr
-		switch x := v.Value.(type) {
-		case int64:
-			if err := c.bindInt64(pstmt, i, x); err != nil {
-				return allocs, err
-			}
-		case float64:
-			if err := c.bindDouble(pstmt, i, x); err != nil {
-				return allocs, err
-			}
-		case bool:
-			v := 0
-			if x {
-				v = 1
-			}
-			if err := c.bindInt(pstmt, i, v); err != nil {
-				return allocs, err
-			}
-		case []byte:
-			if p, err = c.bindBlob(pstmt, i, x); err != nil {
-				return allocs, err
-			}
-		case string:
-			if p, err = c.bindText(pstmt, i, x); err != nil {
-				return allocs, err
-			}
-		case time.Time:
-			switch c.integerTimeFormat {
-			case "unix":
-				if err := c.bindInt64(pstmt, i, x.Unix()); err != nil {
-					return allocs, err
-				}
-			case "unix_milli":
-				if err := c.bindInt64(pstmt, i, x.UnixMilli()); err != nil {
-					return allocs, err
-				}
-			case "unix_micro":
-				if err := c.bindInt64(pstmt, i, x.UnixMicro()); err != nil {
-					return allocs, err
-				}
-			case "unix_nano":
-				if err := c.bindInt64(pstmt, i, x.UnixNano()); err != nil {
-					return allocs, err
-				}
-			default:
-				if p, err = c.bindText(pstmt, i, c.formatTime(x)); err != nil {
-					return allocs, err
-				}
-			}
-
-		case nil:
-			if p, err = c.bindNull(pstmt, i); err != nil {
-				return allocs, err
-			}
-		default:
-			return allocs, fmt.Errorf("sqlite: invalid driver.Value type %T", x)
+		p, err := c.bindValue(pstmt, i, v.Value)
+		if err != nil {
+			return allocs, err
 		}
 		if p != 0 {
 			allocs = append(allocs, p)
 		}
 	}
 	return allocs, nil
+}
+
+func (c *conn) bindPositional(pstmt uintptr, n int, args []driver.NamedValue) (allocs []uintptr, err error) {
+	defer func() {
+		if err == nil {
+			return
+		}
+
+		c.freeAllocs(allocs)
+		allocs = nil
+	}()
+
+	if len(args) != n {
+		return c.bind(pstmt, n, args)
+	}
+	for i, v := range args {
+		if v.Name != "" || v.Ordinal != i+1 {
+			return c.bind(pstmt, n, args)
+		}
+	}
+	for i, v := range args {
+		p, err := c.bindValue(pstmt, i+1, v.Value)
+		if err != nil {
+			return allocs, err
+		}
+		if p != 0 {
+			allocs = append(allocs, p)
+		}
+	}
+	return allocs, nil
+}
+
+func (c *conn) bindValue(pstmt uintptr, idx1 int, value driver.Value) (uintptr, error) {
+	switch x := value.(type) {
+	case int64:
+		return 0, c.bindInt64(pstmt, idx1, x)
+	case float64:
+		return 0, c.bindDouble(pstmt, idx1, x)
+	case bool:
+		v := 0
+		if x {
+			v = 1
+		}
+		return 0, c.bindInt(pstmt, idx1, v)
+	case []byte:
+		return c.bindBlob(pstmt, idx1, x)
+	case string:
+		return c.bindText(pstmt, idx1, x)
+	case time.Time:
+		switch c.integerTimeFormat {
+		case "unix":
+			return 0, c.bindInt64(pstmt, idx1, x.Unix())
+		case "unix_milli":
+			return 0, c.bindInt64(pstmt, idx1, x.UnixMilli())
+		case "unix_micro":
+			return 0, c.bindInt64(pstmt, idx1, x.UnixMicro())
+		case "unix_nano":
+			return 0, c.bindInt64(pstmt, idx1, x.UnixNano())
+		default:
+			return c.bindText(pstmt, idx1, c.formatTime(x))
+		}
+	case nil:
+		return c.bindNull(pstmt, idx1)
+	default:
+		return 0, fmt.Errorf("sqlite: invalid driver.Value type %T", x)
+	}
 }
 
 // C documentation
@@ -588,6 +602,23 @@ func (c *conn) bindParameterName(pstmt uintptr, i int) (string, error) {
 func (c *conn) bindParameterCount(pstmt uintptr) (_ int, err error) {
 	r := sqlite3.Xsqlite3_bind_parameter_count(c.tls, pstmt)
 	return int(r), nil
+}
+
+func (c *conn) hasOnlyPositionalParameters(pstmt uintptr) (bool, error) {
+	n, err := c.bindParameterCount(pstmt)
+	if err != nil {
+		return false, err
+	}
+	for i := 1; i <= n; i++ {
+		name, err := c.bindParameterName(pstmt, i)
+		if err != nil {
+			return false, err
+		}
+		if name != "" {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // C documentation
@@ -803,6 +834,9 @@ func (c *conn) Close() (err error) {
 	defer c.Unlock()
 
 	if c.db != 0 {
+		if err := c.closeStmtCache(); err != nil {
+			return err
+		}
 		if err := c.closeV2(c.db); err != nil {
 			return err
 		}
@@ -930,6 +964,24 @@ func (c *conn) Exec(query string, args []driver.Value) (dr driver.Result, err er
 }
 
 func (c *conn) exec(ctx context.Context, query string, args []driver.NamedValue) (r driver.Result, err error) {
+	cached, ok, err := c.cachedStatement(args, query)
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		s := &stmt{c: c, pstmt: cached.pstmt, positionalOnly: cached.positionalOnly}
+		r, err = s.exec(ctx, args)
+		cached.pstmt = s.pstmt
+		if err != nil {
+			if e := c.discardCachedStatement(cached); e != nil {
+				return nil, e
+			}
+			return nil, err
+		}
+		c.putCachedStatement(cached)
+		return r, nil
+	}
+
 	s, err := c.prepare(ctx, query)
 	if err != nil {
 		return nil, err
@@ -977,6 +1029,28 @@ func (c *conn) Query(query string, args []driver.Value) (dr driver.Rows, err err
 }
 
 func (c *conn) query(ctx context.Context, query string, args []driver.NamedValue) (r driver.Rows, err error) {
+	cached, ok, err := c.cachedStatement(args, query)
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		s := &stmt{c: c, pstmt: cached.pstmt, positionalOnly: cached.positionalOnly}
+		r, err = s.query(ctx, args)
+		cached.pstmt = s.pstmt
+		if err != nil {
+			if e := c.discardCachedStatement(cached); e != nil {
+				return nil, e
+			}
+			return nil, err
+		}
+		if rows, ok := r.(*rows); ok {
+			rows.cacheStmt = cached
+			return r, nil
+		}
+		c.putCachedStatement(cached)
+		return r, nil
+	}
+
 	// Use newStmt directly. c.prepare wraps this, but we need the concrete *stmt type
 	// to manipulate the handle ownership below.
 	s, err := newStmt(c, query)

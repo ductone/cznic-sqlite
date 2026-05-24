@@ -17,10 +17,14 @@ import (
 )
 
 type rows struct {
-	allocs  []uintptr
-	c       *conn
-	columns []string
-	pstmt   uintptr
+	allocs           []uintptr
+	c                *conn
+	columns          []string
+	declTypes        []string
+	integerTimeTypes []bool
+	textTimeTypes    []bool
+	pstmt            uintptr
+	cacheStmt        *cachedStmt
 
 	doStep    bool
 	empty     bool
@@ -48,9 +52,18 @@ func newRows(c *conn, pstmt uintptr, allocs *[]uintptr, empty bool) (r *rows, er
 	}
 
 	r.columns = make([]string, n)
+	r.declTypes = make([]string, n)
+	r.integerTimeTypes = make([]bool, n)
+	r.textTimeTypes = make([]bool, n)
 	for i := range r.columns {
 		if r.columns[i], err = r.c.columnName(pstmt, i); err != nil {
 			return nil, err
+		}
+		r.declTypes[i] = strings.ToUpper(r.c.columnDeclType(pstmt, i))
+		switch r.declTypes[i] {
+		case "DATE", "DATETIME", "TIMESTAMP":
+			r.integerTimeTypes[i] = true
+			r.textTimeTypes[i] = true
 		}
 	}
 
@@ -62,12 +75,35 @@ func (r *rows) Close() (err error) {
 	r.c.freeAllocs(r.allocs)
 	r.allocs = nil
 
+	if r.pstmt == 0 {
+		return nil
+	}
+
 	if r.reuseStmt {
 		// Reset the statement for reuse instead of finalizing it
 		if e := r.c.reset(r.pstmt); e != nil {
+			if r.cacheStmt != nil {
+				_ = r.c.finalize(r.pstmt)
+				r.cacheStmt.pstmt = 0
+				r.pstmt = 0
+			}
 			return e
 		}
-		return r.c.clearBindings(r.pstmt)
+		if e := r.c.clearBindings(r.pstmt); e != nil {
+			if r.cacheStmt != nil {
+				_ = r.c.finalize(r.pstmt)
+				r.cacheStmt.pstmt = 0
+				r.pstmt = 0
+			}
+			return e
+		}
+		if r.cacheStmt != nil {
+			r.cacheStmt.pstmt = r.pstmt
+			r.c.putCachedStatement(r.cacheStmt)
+			r.cacheStmt = nil
+			r.pstmt = 0
+		}
+		return nil
 	}
 
 	return r.c.finalize(r.pstmt)
@@ -125,8 +161,7 @@ func (r *rows) Next(dest []driver.Value) (err error) {
 					// query parameter, because this changes API behavior, so an
 					// opt-in is needed.
 
-					switch r.ColumnTypeDatabaseTypeName(i) {
-					case "DATE", "DATETIME", "TIMESTAMP":
+					if r.integerTimeTypes[i] {
 						// Check for explicit opt-in first.  This fixes the bug for micro/nano users
 						// without breaking the legacy heuristic for existing users.
 						switch r.c.integerTimeFormat {
@@ -151,7 +186,7 @@ func (r *rows) Next(dest []driver.Value) (err error) {
 							// Seconds
 							dest[i] = r.c.applyTimezone(time.Unix(v, 0).UTC())
 						}
-					default:
+					} else {
 						dest[i] = v
 					}
 				}
@@ -168,10 +203,9 @@ func (r *rows) Next(dest []driver.Value) (err error) {
 					return err
 				}
 
-				switch r.ColumnTypeDatabaseTypeName(i) {
-				case "DATE", "DATETIME", "TIMESTAMP":
+				if r.textTimeTypes[i] {
 					dest[i], _ = r.c.parseTime(v)
-				default:
+				} else {
 					dest[i] = v
 				}
 			case sqlite3.SQLITE_BLOB:
@@ -201,7 +235,7 @@ func (r *rows) Next(dest []driver.Value) (err error) {
 // "CHAR", "TEXT", "DECIMAL", "SMALLINT", "INT", "BIGINT", "BOOL", "[]BIGINT",
 // "JSONB", "XML", "TIMESTAMP".
 func (r *rows) ColumnTypeDatabaseTypeName(index int) string {
-	return strings.ToUpper(r.c.columnDeclType(r.pstmt, index))
+	return r.declTypes[index]
 }
 
 // RowsColumnTypeLength may be implemented by Rows. It should return the length
@@ -268,10 +302,10 @@ func (r *rows) ColumnTypeScanType(index int) reflect.Type {
 
 	switch t {
 	case sqlite3.SQLITE_INTEGER:
-		switch strings.ToLower(r.c.columnDeclType(r.pstmt, index)) {
-		case "boolean":
+		switch r.declTypes[index] {
+		case "BOOLEAN":
 			return reflect.TypeOf(false)
-		case "date", "datetime", "time", "timestamp":
+		case "DATE", "DATETIME", "TIME", "TIMESTAMP":
 			return reflect.TypeOf(time.Time{})
 		default:
 			return reflect.TypeOf(int64(0))
@@ -280,8 +314,8 @@ func (r *rows) ColumnTypeScanType(index int) reflect.Type {
 		return reflect.TypeOf(float64(0))
 	case sqlite3.SQLITE_TEXT:
 		if r.c.textToTime {
-			switch strings.ToLower(r.c.columnDeclType(r.pstmt, index)) {
-			case "date", "datetime", "time", "timestamp":
+			switch r.declTypes[index] {
+			case "DATE", "DATETIME", "TIME", "TIMESTAMP":
 				return reflect.TypeOf(time.Time{})
 			}
 		}

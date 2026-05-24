@@ -15,9 +15,10 @@ import (
 )
 
 type stmt struct {
-	c     *conn
-	psql  uintptr
-	pstmt uintptr // The cached SQLite statement handle
+	c              *conn
+	psql           uintptr
+	pstmt          uintptr // The cached SQLite statement handle
+	positionalOnly bool
 }
 
 func newStmt(c *conn, sql string) (*stmt, error) {
@@ -40,8 +41,15 @@ func newStmt(c *conn, sql string) (*stmt, error) {
 	// If *psql (the tail) is 0, we consumed the whole string.
 	hasTail := *(*byte)(unsafe.Pointer(psql)) != 0
 	if pstmt != 0 && !hasTail {
+		positionalOnly, err := c.hasOnlyPositionalParameters(pstmt)
+		if err != nil {
+			c.finalize(pstmt)
+			c.free(p)
+			return nil, err
+		}
 		// Optimization: Single statement. Cache it.
 		s.pstmt = pstmt
+		s.positionalOnly = positionalOnly
 		return s, nil
 	}
 
@@ -81,6 +89,13 @@ func (s *stmt) Close() (err error) {
 // additionally).
 func (s *stmt) Exec(args []driver.Value) (driver.Result, error) { //TODO StmtExecContext
 	return s.exec(context.Background(), toNamedValues(args))
+}
+
+func (s *stmt) bind(pstmt uintptr, n int, args []driver.NamedValue) ([]uintptr, error) {
+	if s.positionalOnly {
+		return s.c.bindPositional(pstmt, n, args)
+	}
+	return s.c.bind(pstmt, n, args)
 }
 
 // toNamedValues converts []driver.Value to []driver.NamedValue
@@ -131,7 +146,7 @@ func (s *stmt) exec(ctx context.Context, args []driver.NamedValue) (r driver.Res
 				return err
 			}
 			if n != 0 {
-				allocs, err := s.c.bind(s.pstmt, n, args)
+				allocs, err := s.bind(s.pstmt, n, args)
 				if err != nil {
 					return err
 				}
@@ -328,7 +343,7 @@ func (s *stmt) query(ctx context.Context, args []driver.NamedValue) (r driver.Ro
 			return nil, err
 		}
 		if n != 0 {
-			if allocs, err = s.c.bind(s.pstmt, n, args); err != nil {
+			if allocs, err = s.bind(s.pstmt, n, args); err != nil {
 				return nil, err
 			}
 		}
