@@ -17,6 +17,7 @@ const maxConnStmtCacheEntries = 64
 type cachedStmt struct {
 	key            string
 	pstmt          uintptr
+	nParam         int
 	positionalOnly bool
 	elem           *list.Element
 }
@@ -55,7 +56,7 @@ func (c *conn) cachedStatement(args []driver.NamedValue, query string) (*cachedS
 		return nil, false, nil
 	}
 
-	positionalOnly, err := c.hasOnlyPositionalParameters(pstmt)
+	nParam, positionalOnly, err := c.parameterInfo(pstmt)
 	if err != nil {
 		if e := c.finalize(pstmt); e != nil {
 			return nil, false, e
@@ -63,7 +64,7 @@ func (c *conn) cachedStatement(args []driver.NamedValue, query string) (*cachedS
 		return nil, false, err
 	}
 
-	return &cachedStmt{key: query, pstmt: pstmt, positionalOnly: positionalOnly}, true, nil
+	return &cachedStmt{key: query, pstmt: pstmt, nParam: nParam, positionalOnly: positionalOnly}, true, nil
 }
 
 func (c *conn) putCachedStatement(entry *cachedStmt) {

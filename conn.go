@@ -59,11 +59,13 @@ func newConn(dsn string) (*conn, error) {
 	}
 
 	c := &conn{tls: libc.NewTLS()}
+	// database/sql serializes use of a driver.Conn; NOMUTEX avoids paying
+	// SQLite's per-connection mutex cost on every VM operation.
 	db, err := c.openV2(
 		dsn,
 		vfsName,
 		sqlite3.SQLITE_OPEN_READWRITE|sqlite3.SQLITE_OPEN_CREATE|
-			sqlite3.SQLITE_OPEN_FULLMUTEX|
+			sqlite3.SQLITE_OPEN_NOMUTEX|
 			sqlite3.SQLITE_OPEN_URI,
 	)
 	if err != nil {
@@ -156,69 +158,73 @@ func (c *conn) formatTime(t time.Time) string {
 // C documentation
 //
 //	const void *sqlite3_column_blob(sqlite3_stmt*, int iCol);
-func (c *conn) columnBlob(pstmt uintptr, iCol int) (v []byte, err error) {
+func (c *conn) columnBlob(pstmt uintptr, iCol int) []byte {
 	p := sqlite3.Xsqlite3_column_blob(c.tls, pstmt, int32(iCol))
-	len, err := c.columnBytes(pstmt, iCol)
-	if err != nil {
-		return nil, err
-	}
+	len := c.columnBytes(pstmt, iCol)
 
 	if p == 0 || len == 0 {
-		return nil, nil
+		return nil
 	}
 
-	v = make([]byte, len)
-	copy(v, (*libc.RawMem)(unsafe.Pointer(p))[:len:len])
-	return v, nil
+	return (*libc.RawMem)(unsafe.Pointer(p))[:len:len]
 }
 
 // C documentation
 //
 //	int sqlite3_column_bytes(sqlite3_stmt*, int iCol);
-func (c *conn) columnBytes(pstmt uintptr, iCol int) (_ int, err error) {
+func (c *conn) columnBytes(pstmt uintptr, iCol int) int {
 	v := sqlite3.Xsqlite3_column_bytes(c.tls, pstmt, int32(iCol))
-	return int(v), nil
+	return int(v)
 }
 
 // C documentation
 //
 //	const unsigned char *sqlite3_column_text(sqlite3_stmt*, int iCol);
-func (c *conn) columnText(pstmt uintptr, iCol int) (v string, err error) {
+func (c *conn) columnText(pstmt uintptr, iCol int) string {
 	p := sqlite3.Xsqlite3_column_text(c.tls, pstmt, int32(iCol))
-	len, err := c.columnBytes(pstmt, iCol)
-	if err != nil {
-		return "", err
-	}
+	len := c.columnBytes(pstmt, iCol)
 
 	if p == 0 || len == 0 {
-		return "", nil
+		return ""
 	}
 
-	return string((*libc.RawMem)(unsafe.Pointer(p))[:len:len]), nil
+	return string((*libc.RawMem)(unsafe.Pointer(p))[:len:len])
+}
+
+func (c *conn) columnTextBytes(pstmt uintptr, iCol int) []byte {
+	p := sqlite3.Xsqlite3_column_text(c.tls, pstmt, int32(iCol))
+	len := c.columnBytes(pstmt, iCol)
+
+	if p == 0 {
+		return nil
+	}
+	if len == 0 {
+		return (*libc.RawMem)(unsafe.Pointer(&bindZeroByte))[:0:0]
+	}
+
+	return (*libc.RawMem)(unsafe.Pointer(p))[:len:len]
 }
 
 // C documentation
 //
 //	double sqlite3_column_double(sqlite3_stmt*, int iCol);
-func (c *conn) columnDouble(pstmt uintptr, iCol int) (v float64, err error) {
-	v = sqlite3.Xsqlite3_column_double(c.tls, pstmt, int32(iCol))
-	return v, nil
+func (c *conn) columnDouble(pstmt uintptr, iCol int) float64 {
+	return sqlite3.Xsqlite3_column_double(c.tls, pstmt, int32(iCol))
 }
 
 // C documentation
 //
 //	sqlite3_int64 sqlite3_column_int64(sqlite3_stmt*, int iCol);
-func (c *conn) columnInt64(pstmt uintptr, iCol int) (v int64, err error) {
-	v = sqlite3.Xsqlite3_column_int64(c.tls, pstmt, int32(iCol))
-	return v, nil
+func (c *conn) columnInt64(pstmt uintptr, iCol int) int64 {
+	return sqlite3.Xsqlite3_column_int64(c.tls, pstmt, int32(iCol))
 }
 
 // C documentation
 //
 //	int sqlite3_column_type(sqlite3_stmt*, int iCol);
-func (c *conn) columnType(pstmt uintptr, iCol int) (_ int, err error) {
+func (c *conn) columnType(pstmt uintptr, iCol int) int {
 	v := sqlite3.Xsqlite3_column_type(c.tls, pstmt, int32(iCol))
-	return int(v), nil
+	return int(v)
 }
 
 // C documentation
@@ -491,6 +497,36 @@ func (c *conn) bindPositional(pstmt uintptr, n int, args []driver.NamedValue) (a
 	return allocs, nil
 }
 
+func (c *conn) bindExecPositional(pstmt uintptr, n int, args []driver.NamedValue) (allocs []uintptr, err error) {
+	defer func() {
+		if err == nil {
+			return
+		}
+
+		c.freeAllocs(allocs)
+		allocs = nil
+	}()
+
+	if len(args) != n {
+		return c.bind(pstmt, n, args)
+	}
+	for i, v := range args {
+		if v.Name != "" || v.Ordinal != i+1 {
+			return c.bind(pstmt, n, args)
+		}
+	}
+	for i, v := range args {
+		p, err := c.bindExecValue(pstmt, i+1, v.Value)
+		if err != nil {
+			return allocs, err
+		}
+		if p != 0 {
+			allocs = append(allocs, p)
+		}
+	}
+	return allocs, nil
+}
+
 func (c *conn) bindValue(pstmt uintptr, idx1 int, value driver.Value) (uintptr, error) {
 	switch x := value.(type) {
 	case int64:
@@ -527,6 +563,17 @@ func (c *conn) bindValue(pstmt uintptr, idx1 int, value driver.Value) (uintptr, 
 	}
 }
 
+func (c *conn) bindExecValue(pstmt uintptr, idx1 int, value driver.Value) (uintptr, error) {
+	switch x := value.(type) {
+	case []byte:
+		return 0, c.bindBlobBorrowed(pstmt, idx1, x)
+	case string:
+		return 0, c.bindTextBorrowed(pstmt, idx1, x)
+	default:
+		return c.bindValue(pstmt, idx1, value)
+	}
+}
+
 // C documentation
 //
 //	int sqlite3_bind_null(sqlite3_stmt*, int);
@@ -553,6 +600,20 @@ func (c *conn) bindText(pstmt uintptr, idx1 int, value string) (uintptr, error) 
 	}
 
 	return p, nil
+}
+
+var bindZeroByte byte
+
+func (c *conn) bindTextBorrowed(pstmt uintptr, idx1 int, value string) error {
+	p := uintptr(unsafe.Pointer(&bindZeroByte))
+	if len(value) != 0 {
+		p = uintptr(unsafe.Pointer(unsafe.StringData(value)))
+	}
+	if rc := sqlite3.Xsqlite3_bind_text(c.tls, pstmt, int32(idx1), p, int32(len(value)), 0); rc != sqlite3.SQLITE_OK {
+		return c.errstr(rc)
+	}
+
+	return nil
 }
 
 // C documentation
@@ -604,21 +665,21 @@ func (c *conn) bindParameterCount(pstmt uintptr) (_ int, err error) {
 	return int(r), nil
 }
 
-func (c *conn) hasOnlyPositionalParameters(pstmt uintptr) (bool, error) {
+func (c *conn) parameterInfo(pstmt uintptr) (int, bool, error) {
 	n, err := c.bindParameterCount(pstmt)
 	if err != nil {
-		return false, err
+		return 0, false, err
 	}
 	for i := 1; i <= n; i++ {
 		name, err := c.bindParameterName(pstmt, i)
 		if err != nil {
-			return false, err
+			return 0, false, err
 		}
 		if name != "" {
-			return false, nil
+			return n, false, nil
 		}
 	}
-	return true, nil
+	return n, true, nil
 }
 
 // C documentation
@@ -969,7 +1030,7 @@ func (c *conn) exec(ctx context.Context, query string, args []driver.NamedValue)
 		return nil, err
 	}
 	if ok {
-		s := &stmt{c: c, pstmt: cached.pstmt, positionalOnly: cached.positionalOnly}
+		s := &stmt{c: c, pstmt: cached.pstmt, nParam: cached.nParam, positionalOnly: cached.positionalOnly}
 		r, err = s.exec(ctx, args)
 		cached.pstmt = s.pstmt
 		if err != nil {
@@ -1034,7 +1095,7 @@ func (c *conn) query(ctx context.Context, query string, args []driver.NamedValue
 		return nil, err
 	}
 	if ok {
-		s := &stmt{c: c, pstmt: cached.pstmt, positionalOnly: cached.positionalOnly}
+		s := &stmt{c: c, pstmt: cached.pstmt, nParam: cached.nParam, positionalOnly: cached.positionalOnly}
 		r, err = s.query(ctx, args)
 		cached.pstmt = s.pstmt
 		if err != nil {
@@ -1232,6 +1293,25 @@ func (c *conn) bindBlob(pstmt uintptr, idx1 int, value []byte) (uintptr, error) 
 	}
 
 	return p, nil
+}
+
+func (c *conn) bindBlobBorrowed(pstmt uintptr, idx1 int, value []byte) error {
+	if value == nil {
+		if rc := sqlite3.Xsqlite3_bind_null(c.tls, pstmt, int32(idx1)); rc != sqlite3.SQLITE_OK {
+			return c.errstr(rc)
+		}
+		return nil
+	}
+
+	p := uintptr(unsafe.Pointer(&bindZeroByte))
+	if len(value) != 0 {
+		p = uintptr(unsafe.Pointer(&value[0]))
+	}
+	if rc := sqlite3.Xsqlite3_bind_blob(c.tls, pstmt, int32(idx1), p, int32(len(value)), 0); rc != sqlite3.SQLITE_OK {
+		return c.errstr(rc)
+	}
+
+	return nil
 }
 
 // Ping implements driver.Pinger

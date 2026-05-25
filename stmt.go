@@ -7,6 +7,7 @@ package sqlite // import "modernc.org/sqlite"
 import (
 	"context"
 	"database/sql/driver"
+	"runtime"
 	"sync/atomic"
 	"unsafe"
 
@@ -18,6 +19,7 @@ type stmt struct {
 	c              *conn
 	psql           uintptr
 	pstmt          uintptr // The cached SQLite statement handle
+	nParam         int
 	positionalOnly bool
 }
 
@@ -26,7 +28,7 @@ func newStmt(c *conn, sql string) (*stmt, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &stmt{c: c, psql: p}
+	s := &stmt{c: c, psql: p, nParam: -1}
 
 	// Attempt to prepare the statement immediately
 	// We make a copy of the pointer because prepareV2 advances it
@@ -41,7 +43,7 @@ func newStmt(c *conn, sql string) (*stmt, error) {
 	// If *psql (the tail) is 0, we consumed the whole string.
 	hasTail := *(*byte)(unsafe.Pointer(psql)) != 0
 	if pstmt != 0 && !hasTail {
-		positionalOnly, err := c.hasOnlyPositionalParameters(pstmt)
+		nParam, positionalOnly, err := c.parameterInfo(pstmt)
 		if err != nil {
 			c.finalize(pstmt)
 			c.free(p)
@@ -49,6 +51,7 @@ func newStmt(c *conn, sql string) (*stmt, error) {
 		}
 		// Optimization: Single statement. Cache it.
 		s.pstmt = pstmt
+		s.nParam = nParam
 		s.positionalOnly = positionalOnly
 		return s, nil
 	}
@@ -98,6 +101,13 @@ func (s *stmt) bind(pstmt uintptr, n int, args []driver.NamedValue) ([]uintptr, 
 	return s.c.bind(pstmt, n, args)
 }
 
+func (s *stmt) bindExec(pstmt uintptr, n int, args []driver.NamedValue) ([]uintptr, error) {
+	if s.positionalOnly {
+		return s.c.bindExecPositional(pstmt, n, args)
+	}
+	return s.c.bind(pstmt, n, args)
+}
+
 // toNamedValues converts []driver.Value to []driver.NamedValue
 func toNamedValues(vals []driver.Value) (r []driver.NamedValue) {
 	r = make([]driver.NamedValue, len(vals))
@@ -139,20 +149,22 @@ func (s *stmt) exec(ctx context.Context, args []driver.NamedValue) (r driver.Res
 
 	// OPTIMIZED PATH: Single Cached Statement
 	if s.pstmt != 0 {
+		var allocs []uintptr
 		err = func() error {
 			// Bind
-			n, err := s.c.bindParameterCount(s.pstmt)
-			if err != nil {
-				return err
-			}
-			if n != 0 {
-				allocs, err := s.bind(s.pstmt, n, args)
+			n := s.nParam
+			if n < 0 {
+				var err error
+				n, err = s.c.bindParameterCount(s.pstmt)
 				if err != nil {
 					return err
 				}
-				// Free allocations after step
-				if len(allocs) != 0 {
-					defer func() { s.c.freeAllocs(allocs) }()
+			}
+			if n != 0 {
+				var err error
+				allocs, err = s.bindExec(s.pstmt, n, args)
+				if err != nil {
+					return err
 				}
 			}
 
@@ -189,14 +201,21 @@ func (s *stmt) exec(ctx context.Context, args []driver.NamedValue) (r driver.Res
 			return err
 		}()
 
-		// RESET (Crucial: Do not finalize)
-		// We must reset the VM to allow reuse.
-		// We also clear bindings to prevent leaking memory or state to next call.
+		// RESET (Crucial: Do not finalize). Clear bindings so copied or
+		// borrowed parameter pointers are not retained between executions.
 		if resetErr := s.c.reset(s.pstmt); resetErr != nil && err == nil {
 			err = resetErr
 		}
 		if clearErr := s.c.clearBindings(s.pstmt); clearErr != nil && err == nil {
 			err = clearErr
+		}
+		if len(allocs) != 0 {
+			s.c.freeAllocs(allocs)
+			allocs = nil
+		}
+		if len(args) != 0 {
+			// Keep borrowed Exec bind inputs live through reset/clearBindings.
+			runtime.KeepAlive(args)
 		}
 		return r, err
 	}
@@ -338,9 +357,12 @@ func (s *stmt) query(ctx context.Context, args []driver.NamedValue) (r driver.Ro
 	if s.pstmt != 0 {
 		var allocs []uintptr
 		// Bind
-		n, err := s.c.bindParameterCount(s.pstmt)
-		if err != nil {
-			return nil, err
+		n := s.nParam
+		if n < 0 {
+			n, err = s.c.bindParameterCount(s.pstmt)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if n != 0 {
 			if allocs, err = s.bind(s.pstmt, n, args); err != nil {

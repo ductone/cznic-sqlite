@@ -23,6 +23,7 @@ type rows struct {
 	declTypes        []string
 	integerTimeTypes []bool
 	textTimeTypes    []bool
+	textByteTypes    []bool
 	pstmt            uintptr
 	cacheStmt        *cachedStmt
 
@@ -55,6 +56,7 @@ func newRows(c *conn, pstmt uintptr, allocs *[]uintptr, empty bool) (r *rows, er
 	r.declTypes = make([]string, n)
 	r.integerTimeTypes = make([]bool, n)
 	r.textTimeTypes = make([]bool, n)
+	r.textByteTypes = make([]bool, n)
 	for i := range r.columns {
 		if r.columns[i], err = r.c.columnName(pstmt, i); err != nil {
 			return nil, err
@@ -64,6 +66,8 @@ func newRows(c *conn, pstmt uintptr, allocs *[]uintptr, empty bool) (r *rows, er
 		case "DATE", "DATETIME", "TIMESTAMP":
 			r.integerTimeTypes[i] = true
 			r.textTimeTypes[i] = true
+		case "TEXT":
+			r.textByteTypes[i] = true
 		}
 	}
 
@@ -140,17 +144,11 @@ func (r *rows) Next(dest []driver.Value) (err error) {
 		}
 
 		for i := range dest {
-			ct, err := r.c.columnType(r.pstmt, i)
-			if err != nil {
-				return err
-			}
+			ct := r.c.columnType(r.pstmt, i)
 
 			switch ct {
 			case sqlite3.SQLITE_INTEGER:
-				v, err := r.c.columnInt64(r.pstmt, i)
-				if err != nil {
-					return err
-				}
+				v := r.c.columnInt64(r.pstmt, i)
 
 				if !r.c.intToTime {
 					dest[i] = v
@@ -191,28 +189,20 @@ func (r *rows) Next(dest []driver.Value) (err error) {
 					}
 				}
 			case sqlite3.SQLITE_FLOAT:
-				v, err := r.c.columnDouble(r.pstmt, i)
-				if err != nil {
-					return err
-				}
+				v := r.c.columnDouble(r.pstmt, i)
 
 				dest[i] = v
 			case sqlite3.SQLITE_TEXT:
-				v, err := r.c.columnText(r.pstmt, i)
-				if err != nil {
-					return err
-				}
-
 				if r.textTimeTypes[i] {
+					v := r.c.columnText(r.pstmt, i)
 					dest[i], _ = r.c.parseTime(v)
+				} else if r.textByteTypes[i] {
+					dest[i] = r.c.columnTextBytes(r.pstmt, i)
 				} else {
-					dest[i] = v
+					dest[i] = r.c.columnText(r.pstmt, i)
 				}
 			case sqlite3.SQLITE_BLOB:
-				v, err := r.c.columnBlob(r.pstmt, i)
-				if err != nil {
-					return err
-				}
+				v := r.c.columnBlob(r.pstmt, i)
 
 				dest[i] = v
 			case sqlite3.SQLITE_NULL:
@@ -251,10 +241,7 @@ func (r *rows) ColumnTypeDatabaseTypeName(index int) string {
 //	int           (0, false)
 //	bytea(30)     (30, true)
 func (r *rows) ColumnTypeLength(index int) (length int64, ok bool) {
-	t, err := r.c.columnType(r.pstmt, index)
-	if err != nil {
-		return 0, false
-	}
+	t := r.c.columnType(r.pstmt, index)
 
 	switch t {
 	case sqlite3.SQLITE_INTEGER:
@@ -295,10 +282,7 @@ func (r *rows) ColumnTypePrecisionScale(index int) (precision, scale int64, ok b
 // value type that can be used to scan types into. For example, the database
 // column type "bigint" this should return "reflect.TypeOf(int64(0))".
 func (r *rows) ColumnTypeScanType(index int) reflect.Type {
-	t, err := r.c.columnType(r.pstmt, index)
-	if err != nil {
-		return reflect.TypeOf("")
-	}
+	t := r.c.columnType(r.pstmt, index)
 
 	switch t {
 	case sqlite3.SQLITE_INTEGER:
