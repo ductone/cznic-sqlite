@@ -24,6 +24,7 @@ type rows struct {
 	integerTimeTypes []bool
 	textTimeTypes    []bool
 	textByteTypes    []bool
+	blobTypes        []bool
 	pstmt            uintptr
 	cacheStmt        *cachedStmt
 
@@ -57,6 +58,7 @@ func newRows(c *conn, pstmt uintptr, allocs *[]uintptr, empty bool) (r *rows, er
 	r.integerTimeTypes = make([]bool, n)
 	r.textTimeTypes = make([]bool, n)
 	r.textByteTypes = make([]bool, n)
+	r.blobTypes = make([]bool, n)
 	for i := range r.columns {
 		if r.columns[i], err = r.c.columnName(pstmt, i); err != nil {
 			return nil, err
@@ -67,7 +69,9 @@ func newRows(c *conn, pstmt uintptr, allocs *[]uintptr, empty bool) (r *rows, er
 			r.integerTimeTypes[i] = true
 			r.textTimeTypes[i] = true
 		case "TEXT":
-			r.textByteTypes[i] = true
+			r.textByteTypes[i] = r.c.columnNotNull(pstmt, i)
+		case "BLOB":
+			r.blobTypes[i] = r.c.columnNotNull(pstmt, i)
 		}
 	}
 
@@ -144,6 +148,15 @@ func (r *rows) Next(dest []driver.Value) (err error) {
 		}
 
 		for i := range dest {
+			if r.textByteTypes[i] {
+				dest[i] = r.c.columnTextBytes(r.pstmt, i)
+				continue
+			}
+			if r.blobTypes[i] {
+				dest[i] = r.c.columnBlob(r.pstmt, i)
+				continue
+			}
+
 			ct := r.c.columnType(r.pstmt, i)
 
 			switch ct {
@@ -196,8 +209,6 @@ func (r *rows) Next(dest []driver.Value) (err error) {
 				if r.textTimeTypes[i] {
 					v := r.c.columnText(r.pstmt, i)
 					dest[i], _ = r.c.parseTime(v)
-				} else if r.textByteTypes[i] {
-					dest[i] = r.c.columnTextBytes(r.pstmt, i)
 				} else {
 					dest[i] = r.c.columnText(r.pstmt, i)
 				}

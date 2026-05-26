@@ -199,6 +199,9 @@ func (c *conn) columnTextBytes(pstmt uintptr, iCol int) []byte {
 		return nil
 	}
 	if len == 0 {
+		if c.columnType(pstmt, iCol) == sqlite3.SQLITE_NULL {
+			return nil
+		}
 		return (*libc.RawMem)(unsafe.Pointer(&bindZeroByte))[:0:0]
 	}
 
@@ -240,6 +243,30 @@ func (c *conn) columnDeclType(pstmt uintptr, iCol int) string {
 func (c *conn) columnName(pstmt uintptr, n int) (string, error) {
 	p := sqlite3.Xsqlite3_column_name(c.tls, pstmt, int32(n))
 	return libc.GoString(p), nil
+}
+
+func (c *conn) columnNotNull(pstmt uintptr, iCol int) bool {
+	zDb := sqlite3.Xsqlite3_column_database_name(c.tls, pstmt, int32(iCol))
+	zTable := sqlite3.Xsqlite3_column_table_name(c.tls, pstmt, int32(iCol))
+	zColumn := sqlite3.Xsqlite3_column_origin_name(c.tls, pstmt, int32(iCol))
+	if zTable == 0 || zColumn == 0 {
+		return false
+	}
+
+	var notNull int32
+	rc := sqlite3.Xsqlite3_table_column_metadata(
+		c.tls,
+		c.db,
+		zDb,
+		zTable,
+		zColumn,
+		0,
+		0,
+		uintptr(unsafe.Pointer(&notNull)),
+		0,
+		0,
+	)
+	return rc == sqlite3.SQLITE_OK && notNull != 0
 }
 
 // ColumnInfo returns column information for query.
@@ -482,10 +509,15 @@ func (c *conn) bindPositional(pstmt uintptr, n int, args []driver.NamedValue) (a
 	}
 	for i, v := range args {
 		if v.Name != "" || v.Ordinal != i+1 {
+			if len(allocs) != 0 {
+				c.freeAllocs(allocs)
+				allocs = nil
+			}
+			if err := c.clearBindings(pstmt); err != nil {
+				return nil, err
+			}
 			return c.bind(pstmt, n, args)
 		}
-	}
-	for i, v := range args {
 		p, err := c.bindValue(pstmt, i+1, v.Value)
 		if err != nil {
 			return allocs, err
@@ -512,10 +544,15 @@ func (c *conn) bindExecPositional(pstmt uintptr, n int, args []driver.NamedValue
 	}
 	for i, v := range args {
 		if v.Name != "" || v.Ordinal != i+1 {
+			if len(allocs) != 0 {
+				c.freeAllocs(allocs)
+				allocs = nil
+			}
+			if err := c.clearBindings(pstmt); err != nil {
+				return nil, err
+			}
 			return c.bind(pstmt, n, args)
 		}
-	}
-	for i, v := range args {
 		p, err := c.bindExecValue(pstmt, i+1, v.Value)
 		if err != nil {
 			return allocs, err
@@ -721,7 +758,7 @@ func (c *conn) prepareV2(zSQL *uintptr) (pstmt uintptr, err error) {
 	for {
 		// https://gitlab.com/cznic/sqlite/-/issues/236
 		// trc("Xsqlite3_prepare_v2(`%s`)", libc.GoString(*zSQL))
-		switch rc := sqlite3.Xsqlite3_prepare_v2(c.tls, c.db, *zSQL, -1, ppstmt, pptail); rc {
+		switch rc := sqlite3.Xsqlite3_prepare_v3(c.tls, c.db, *zSQL, -1, sqlite3.SQLITE_PREPARE_PERSISTENT, ppstmt, pptail); rc {
 		case sqlite3.SQLITE_OK:
 			*zSQL = *(*uintptr)(unsafe.Pointer(pptail))
 			return *(*uintptr)(unsafe.Pointer(ppstmt)), nil
